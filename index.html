@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ペンローズタイリング 非周期的パターン フラクタル</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { margin: 0; overflow: hidden; background: #0f0f1a; }
+  canvas { display: block; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+  #ui {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 10px 16px;
+    background: rgba(15,15,26,0.92);
+    backdrop-filter: blur(6px);
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    z-index: 10;
+  }
+  label { color: #ccc; font-size: 13px; white-space: nowrap; }
+  input[type=range] { width: 90px; accent-color: #f59e0b; }
+  button {
+    padding: 4px 12px; border-radius: 6px; font-size: 13px; cursor: pointer;
+    border: 1px solid rgba(255,255,255,0.2);
+    background: rgba(255,255,255,0.08); color: #eee;
+    transition: background 0.15s;
+  }
+  button:hover { background: rgba(255,255,255,0.18); }
+  button.active { background: rgba(245,158,11,0.3); border-color: #f59e0b; }
+  #info { color: #888; font-size: 12px; margin-left: auto; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <span style="color:#f59e0b;font-weight:700;font-size:14px">🔺 Penrose Tiling</span>
+  <label>深さ: <span id="depthVal">3</span>
+    <input type="range" id="depthSlider" min="1" max="5" value="3">
+  </label>
+  <button id="symBtn">5回対称: OFF</button>
+  <button id="animBtn">▶ 自動インフレーション</button>
+  <button id="resetBtn">リセット</button>
+  <span id="info">ドラッグでパン</span>
+</div>
+<canvas id="c"></canvas>
+
+<script>
+"use strict";
+// ——— Penrose P2 (kite & dart) via inflation substitution ———
+// Golden ratio
+const PHI = (1 + Math.sqrt(5)) / 2;
+const PI = Math.PI;
+const DEG36 = PI / 5;
+
+// Triangle types: acute (kite half), obtuse (dart half)
+// Each triangle is {type:'A'|'O', A, B, C} (vertices as {x,y})
+// Inflation rules produce new triangles
+
+function vec(x, y) { return { x, y }; }
+function vadd(a, b) { return vec(a.x + b.x, a.y + b.y); }
+function vsub(a, b) { return vec(a.x - b.x, a.y - b.y); }
+function vscale(v, s) { return vec(v.x * s, v.y * s); }
+function vlerp(a, b, t) { return vadd(a, vscale(vsub(b, a), t)); }
+
+// Inflate one triangle into smaller triangles
+function inflate(tri) {
+  const { type, A, B, C } = tri;
+  if (type === 'A') {
+    // Acute triangle: A is the apex (36° angle)
+    const P = vadd(A, vscale(vsub(B, A), 1 / PHI));
+    return [
+      { type: 'A', A: C, B: P, C: B },
+      { type: 'O', A: P, B: C, C: A },
+    ];
+  } else {
+    // Obtuse triangle: A is the apex (108° angle)
+    const Q = vadd(B, vscale(vsub(A, B), 1 / PHI));
+    return [
+      { type: 'O', A: Q, B: C, C: B },
+      { type: 'A', A: Q, B: A, C: C },
+    ];
+  }
+}
+
+function inflateAll(tris) {
+  const out = [];
+  for (const t of tris) for (const s of inflate(t)) out.push(s);
+  return out;
+}
+
+// Build initial wheel of triangles (10 acute triangles around center)
+function buildInitial() {
+  const tris = [];
+  for (let i = 0; i < 10; i++) {
+    const a0 = (2 * i - 1) * DEG36;
+    const a1 = (2 * i + 1) * DEG36;
+    const A = vec(0, 0);
+    const B = vec(Math.cos(a0), Math.sin(a0));
+    const C = vec(Math.cos(a1), Math.sin(a1));
+    tris.push({ type: i % 2 === 0 ? 'A' : 'A', A, B: B, C });
+  }
+  // Alternate orientation for half
+  const result = [];
+  for (let i = 0; i < 10; i++) {
+    const a0 = (2 * i) * DEG36;
+    const a1 = (2 * i + 2) * DEG36;
+    const A = vec(0, 0);
+    const B = vec(Math.cos(a0), Math.sin(a0));
+    const C = vec(Math.cos(a1), Math.sin(a1));
+    if (i % 2 === 0) {
+      result.push({ type: 'A', A, B, C });
+    } else {
+      result.push({ type: 'A', A, B: C, C: B });
+    }
+  }
+  return result;
+}
+
+// Compute triangles for given depth
+function computeTiles(depth) {
+  let tris = buildInitial();
+  for (let d = 0; d < depth; d++) tris = inflateAll(tris);
+  return tris;
+}
+
+// ——— Canvas setup ———
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight - 46;
+  draw();
+}
+window.addEventListener('resize', resize);
+
+// View state
+let panX = 0, panY = 0, scale = 1;
+
+// Controls
+let depth = 3;
+let showSym = false;
+let currentTiles = [];
+
+function getScale() {
+  // Auto-scale so depth triangles fill ~half viewport
+  const baseR = Math.min(W, H) * 0.45;
+  const triScale = Math.pow(PHI, depth);
+  return baseR / triScale * PHI;
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#0f0f1a';
+  ctx.fillRect(0, 0, W, H);
+
+  const s = getScale() * scale;
+  const cx = W / 2 + panX;
+  const cy = (H) / 2 + panY;
+
+  function tx(v) { return cx + v.x * s; }
+  function ty(v) { return cy + v.y * s; }
+
+  // Draw triangles
+  for (const tri of currentTiles) {
+    ctx.beginPath();
+    ctx.moveTo(tx(tri.A), ty(tri.A));
+    ctx.lineTo(tx(tri.B), ty(tri.B));
+    ctx.lineTo(tx(tri.C), ty(tri.C));
+    ctx.closePath();
+    ctx.fillStyle = tri.type === 'A' ? 'rgba(245,158,11,0.75)' : 'rgba(59,130,246,0.75)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    ctx.lineWidth = 0.5;
+    ctx.stroke();
+  }
+
+  // 5-fold symmetry overlay
+  if (showSym) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    for (let i = 0; i < 5; i++) {
+      const angle = i * 2 * PI / 5 - PI / 2;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(Math.cos(angle) * Math.min(W, H) * 0.5,
+                 Math.sin(angle) * Math.min(W, H) * 0.5);
+      ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([6, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+  }
+}
+
+function rebuild() {
+  currentTiles = computeTiles(depth);
+  document.getElementById('depthVal').textContent = depth;
+  draw();
+}
+
+// ——— Animation ———
+let animRunning = false;
+let animTimer = null;
+
+function stepAnim() {
+  depth = depth >= 5 ? 1 : depth + 1;
+  document.getElementById('depthSlider').value = depth;
+  rebuild();
+}
+
+document.getElementById('animBtn').addEventListener('click', () => {
+  animRunning = !animRunning;
+  document.getElementById('animBtn').textContent = animRunning ? '⏸ 停止' : '▶ 自動インフレーション';
+  document.getElementById('animBtn').classList.toggle('active', animRunning);
+  if (animRunning) {
+    animTimer = setInterval(stepAnim, 1200);
+  } else {
+    clearInterval(animTimer);
+  }
+});
+
+document.getElementById('depthSlider').addEventListener('input', e => {
+  depth = parseInt(e.target.value);
+  rebuild();
+});
+
+document.getElementById('symBtn').addEventListener('click', () => {
+  showSym = !showSym;
+  document.getElementById('symBtn').textContent = `5回対称: ${showSym ? 'ON' : 'OFF'}`;
+  document.getElementById('symBtn').classList.toggle('active', showSym);
+  draw();
+});
+
+document.getElementById('resetBtn').addEventListener('click', () => {
+  panX = 0; panY = 0; scale = 1;
+  depth = 3;
+  document.getElementById('depthSlider').value = 3;
+  rebuild();
+});
+
+// ——— Pan ———
+let dragging = false, lastMX = 0, lastMY = 0;
+canvas.addEventListener('mousedown', e => {
+  dragging = true; lastMX = e.clientX; lastMY = e.clientY;
+  canvas.classList.add('dragging');
+});
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  panX += e.clientX - lastMX;
+  panY += e.clientY - lastMY;
+  lastMX = e.clientX; lastMY = e.clientY;
+  draw();
+});
+window.addEventListener('mouseup', () => { dragging = false; canvas.classList.remove('dragging'); });
+
+// Touch support
+canvas.addEventListener('touchstart', e => {
+  if (e.touches.length === 1) {
+    dragging = true;
+    lastMX = e.touches[0].clientX;
+    lastMY = e.touches[0].clientY;
+  }
+}, { passive: true });
+canvas.addEventListener('touchmove', e => {
+  if (!dragging || e.touches.length !== 1) return;
+  panX += e.touches[0].clientX - lastMX;
+  panY += e.touches[0].clientY - lastMY;
+  lastMX = e.touches[0].clientX;
+  lastMY = e.touches[0].clientY;
+  draw();
+}, { passive: true });
+canvas.addEventListener('touchend', () => { dragging = false; });
+
+// Init
+resize();
+rebuild();
+</script>
+</body>
+</html>
